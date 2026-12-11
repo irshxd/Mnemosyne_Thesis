@@ -20,3 +20,7 @@ moondream-4bit/model.safetensors
 .vscode/
 .idea/
 *.log
+
+
+# Local diagnostics (never commit benchmark logs)
+/diagnostics/
