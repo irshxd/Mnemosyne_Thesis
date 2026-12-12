@@ -5,6 +5,18 @@ import os
 import multiprocessing
 import datetime
 import subprocess
+import csv
+from pathlib import Path
+from queue import Empty
+from uuid import uuid4
+
+TRACE_FIELDS = ("utc", "run_id", "event", "frame_id", "camera_index", "source_width",
+                "source_height", "input_width", "input_height", "resize_ms",
+                "queue_ms", "inference_ms", "after_read_to_result_ms", "output_chars",
+                "frames_read", "frames_sent", "frames_returned", "error_type")
+
+def elapsed_ms(start, end):
+    return round((end - start) / 1e6, 3)
 
 # Ensure server directory is in python path for process B
 SERVER_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -20,13 +32,17 @@ def log(msg):
 
 # --- PROCESS B: THE BRAIN (GPU/MPS/CUDA) ---
 def brain_process_entry(input_queue, output_queue):
+    phase, frame_id = "model_load_failed", None
     try:
         if SERVER_DIR not in sys.path:
             sys.path.insert(0, SERVER_DIR)
         from vision_engine import MnemosyneAI
         
         log("⏳ [BRAIN] Loading VLM Model into memory...")
-        ai = MnemosyneAI()
+        model = os.environ.get("MNEMOSYNE_MODEL_DIR")
+        ai = MnemosyneAI(model_path=model) if model else MnemosyneAI()
+        output_queue.put({"event": "model_ready"})
+        phase = "worker_failed"
         log("✅ [BRAIN] Model Ready for Inference.")
         
         last_spoken = ""
@@ -34,15 +50,21 @@ def brain_process_entry(input_queue, output_queue):
 
         while True:
             # 1. Wait for frame from camera process
-            frame = input_queue.get()
+            frame, frame_id, read_ns, submitted_ns = input_queue.get()
             
             # 2. Analyze frame with VLM
-            start = time.time()
+            start = time.perf_counter_ns()
+            output_queue.put({"event": "worker_received", "frame_id": frame_id,
+                              "queue_ms": elapsed_ms(submitted_ns, start)})
             text = ai.describe_scene(frame, max_tokens=20)
-            duration = time.time() - start
+            finish = time.perf_counter_ns()
+            duration = (finish - start) / 1e9
             
             # 3. Send result back to main process
-            output_queue.put({'text': text, 'duration': duration})
+            output_queue.put({"event": "scene_result", "frame_id": frame_id,
+                              "text": text, "duration": duration,
+                              "inference_ms": elapsed_ms(start, finish),
+                              "after_read_to_result_ms": elapsed_ms(read_ns, finish)})
             
             # 4. Speak / Log text output (Only speak when text changes or re-announce hazard after delay)
             now = time.time()
@@ -57,6 +79,7 @@ def brain_process_entry(input_queue, output_queue):
                 last_speak_time = now
                     
     except Exception as e:
+        output_queue.put({"event": phase, "frame_id": frame_id, "error_type": type(e).__name__})
         log(f"❌ [BRAIN] CRITICAL ERROR: {e}")
 
 def get_macos_camera_names():
@@ -110,7 +133,19 @@ def open_camera_stream(idx):
     return None
 
 # --- PROCESS A: THE BODY (Camera/UI/Terminal Output) ---
-def run_system():
+def run_system(trace=None):
+    run_id = uuid4().hex[:12]
+    writer = csv.DictWriter(trace, fieldnames=TRACE_FIELDS) if trace else None
+    if writer:
+        writer.writeheader()
+
+    def record(event, **data):
+        if writer:
+            utc = datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="milliseconds")
+            writer.writerow(dict(data, utc=utc, run_id=run_id, event=event))
+            trace.flush()
+
+    record("run_started")
     mac_cams = get_macos_camera_names()
     log("🔍 Scanning available camera devices...")
     available_cams = discover_available_cameras(mac_cams)
@@ -166,12 +201,18 @@ def run_system():
 
     if not cap:
         log("❌ No Active Camera Device Found!")
+        record("camera_open_failed", camera_index=preferred_cam)
         p.terminate()
+        p.join()
         sys.exit(1)
 
     log(f"✅ Active Feed: Camera Index {connected_idx} [{available_cams.get(connected_idx, 'Camera')}]")
 
+    record("camera_open", camera_index=connected_idx)
     last_scan_time = time.time()
+    last_camera_stats = time.monotonic()
+    frames_read = frames_sent = frames_returned = 0
+    brain_ready = False
     is_brain_busy = False 
     latest_text = "Analyzing scene..."
     has_display = os.environ.get('DISPLAY') is not None or sys.platform == 'darwin'
@@ -189,17 +230,35 @@ def run_system():
     try:
         while True:
             # --- CHECK FOR AI RESPONSES ---
-            while not output_queue.empty():
-                result = output_queue.get()
-                latest_text = result['text']
-                latest_duration = result['duration']
-                log(f"⚡ [AI SCENE READOUT] ({latest_duration:.2f}s latency): \"{latest_text}\"")
-                is_brain_busy = False
+            while True:
+                try:
+                    result = output_queue.get_nowait()
+                except Empty:
+                    break
+                event = result.pop("event")
+                if event == "model_ready":
+                    brain_ready = True
+                    record(event)
+                elif event == "scene_result":
+                    latest_text = result.pop("text")
+                    latest_duration = result.pop("duration")
+                    frames_returned += 1
+                    record(event, output_chars=len(latest_text), **result)
+                    log(f'⚡ [AI SCENE READOUT] (frame {result["frame_id"]}, {latest_duration:.2f}s inference): "{latest_text}"')
+                    is_brain_busy = False
+                else:
+                    record(event, **result)
+                    if event.endswith("_failed"):
+                        brain_ready = False
+                        latest_text = "Model worker stopped. See the terminal log."
 
             # --- CAPTURE FRAME WITH AUTO-RECONNECT ---
             ret, frame = cap.read()
+            read_ns = time.perf_counter_ns()
             if not ret or frame is None:
                 failed_captures += 1
+                if failed_captures == 5:
+                    record("camera_read_failed", camera_index=connected_idx)
                 if failed_captures >= 5:
                     log(f"⚠️ Stream lost on Camera {connected_idx}. Attempting reconnect...")
                     if cap:
@@ -217,10 +276,19 @@ def run_system():
             else:
                 failed_captures = 0
 
+            frames_read += 1
+            if trace and (frames_read == 1 or time.monotonic() - last_camera_stats >= 1):
+                h, w = frame.shape[:2]
+                record("camera_progress", camera_index=connected_idx,
+                       source_width=w, source_height=h, frames_read=frames_read,
+                       frames_sent=frames_sent, frames_returned=frames_returned)
+                last_camera_stats = time.monotonic()
+
             # --- SEND FRAME TO BRAIN ---
             now = time.time()
-            if (now - last_scan_time > SCAN_INTERVAL) and not is_brain_busy:
+            if brain_ready and (now - last_scan_time > SCAN_INTERVAL) and not is_brain_busy:
                 h, w = frame.shape[:2]
+                resize_start = time.perf_counter_ns()
                 if w > 378:
                     scale = 378 / w
                     small_frame = cv2.resize(frame, (0, 0), fx=scale, fy=scale)
@@ -228,7 +296,13 @@ def run_system():
                     small_frame = frame
 
                 if not input_queue.full():
-                    input_queue.put(small_frame)
+                    uh, uw = small_frame.shape[:2]
+                    submitted_ns = time.perf_counter_ns()
+                    input_queue.put((small_frame, frames_read, read_ns, submitted_ns))
+                    frames_sent += 1
+                    record("frame_submitted", frame_id=frames_read, camera_index=connected_idx,
+                           source_width=w, source_height=h, input_width=uw, input_height=uh,
+                           resize_ms=elapsed_ms(resize_start, submitted_ns))
                     is_brain_busy = True
                     last_scan_time = now
 
@@ -362,8 +436,17 @@ def run_system():
                 cv2.destroyAllWindows()
             except Exception:
                 pass
+        record("run_ended", frames_read=frames_read, frames_sent=frames_sent,
+               frames_returned=frames_returned)
         log("✅ Mnemosyne Shutdown Complete.")
 
 if __name__ == "__main__":
     multiprocessing.set_start_method('spawn', force=True)
-    run_system()
+    path = os.environ.get("MNEMOSYNE_LIVE_CSV")
+    if path:
+        target = Path(path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with target.open("x", encoding="utf-8", newline="") as trace:
+            run_system(trace)
+    else:
+        run_system()
