@@ -29,7 +29,7 @@ class InputQueue(queue.Queue):
         assert frame.shape[:2] == (213,378)
         self.out.put({'event':'worker_received','frame_id':ident,'queue_ms':0.2})
         self.out.put({'event':'scene_result','frame_id':ident,'inference_ms':100,
-                      'after_read_to_result_ms':102,'text':'test caption','duration':0.1})
+                      'after_read_to_result_ms':102,'read_ns':0,'ready_ns':0,'text':'test caption','duration':0.1})
 
 class LiveTraceTests(unittest.TestCase):
     def simulate(self, event):

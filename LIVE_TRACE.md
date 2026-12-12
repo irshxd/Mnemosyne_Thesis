@@ -13,3 +13,7 @@ Adjust the model folder if needed. The CSV records model readiness or failure, c
 Wait for Model Ready, then hold each scene for 10–15 seconds. Try an empty desk, a mug in good light, then the same mug in low light. Note the order and about when you changed scenes. Stop with q or Ctrl-C. Share the CSV and terminal log, even if the run produced no captions. The last event reached is useful for troubleshooting.
 
 This trace complements the synthetic diagnostic. It does not measure the effect of resizing on speed without a controlled comparison.
+
+## Experimental low-stale narration
+
+The camera/model trace also logs speech launch, duplicate suppression, replacement and stale drops. Narration doesn't wait inside the inference worker. There is only one pending caption; a newer caption replaces it. The defaults skip captions waiting more than 350 ms after inference or whose frames are more than 3 s old at launch decision. This may produce silence instead of a late caption. A process launch is not the first audible word. An already speaking caption is not interrupted by every new caption. Do not use this experiment for navigation or obstacle avoidance; bench-test with staged scenes only.

@@ -13,7 +13,8 @@ from uuid import uuid4
 TRACE_FIELDS = ("utc", "run_id", "event", "frame_id", "camera_index", "source_width",
                 "source_height", "input_width", "input_height", "resize_ms",
                 "queue_ms", "inference_ms", "after_read_to_result_ms", "output_chars",
-                "frames_read", "frames_sent", "frames_returned", "error_type")
+                "frames_read", "frames_sent", "frames_returned", "error_type",
+                "read_to_tts_launch_ms", "result_to_tts_launch_ms")
 
 def elapsed_ms(start, end):
     return round((end - start) / 1e6, 3)
@@ -22,6 +23,8 @@ def elapsed_ms(start, end):
 SERVER_DIR = os.path.dirname(os.path.abspath(__file__))
 if SERVER_DIR not in sys.path:
     sys.path.insert(0, SERVER_DIR)
+
+from speech_latest import LatestSpeech
 
 # --- CONFIGURATION ---
 SCAN_INTERVAL = 0.5   
@@ -45,8 +48,6 @@ def brain_process_entry(input_queue, output_queue):
         phase = "worker_failed"
         log("✅ [BRAIN] Model Ready for Inference.")
         
-        last_spoken = ""
-        last_speak_time = 0
 
         while True:
             # 1. Wait for frame from camera process
@@ -63,21 +64,11 @@ def brain_process_entry(input_queue, output_queue):
             # 3. Send result back to main process
             output_queue.put({"event": "scene_result", "frame_id": frame_id,
                               "text": text, "duration": duration,
+                              "read_ns": read_ns, "ready_ns": finish,
                               "inference_ms": elapsed_ms(start, finish),
                               "after_read_to_result_ms": elapsed_ms(read_ns, finish)})
             
-            # 4. Speak / Log text output (Only speak when text changes or re-announce hazard after delay)
-            now = time.time()
-            is_hazard = any(w in text.lower() for w in ["hazard", "caution", "danger", "step", "stair", "stop", "obstacle"])
-            
-            if text and text != last_spoken:
-                ai.speak(text)
-                last_spoken = text
-                last_speak_time = now
-            elif text and is_hazard and (now - last_speak_time > 8.0):
-                ai.speak(text)
-                last_speak_time = now
-                    
+
     except Exception as e:
         output_queue.put({"event": phase, "frame_id": frame_id, "error_type": type(e).__name__})
         log(f"❌ [BRAIN] CRITICAL ERROR: {e}")
@@ -226,6 +217,7 @@ def run_system(trace=None):
     log("=================================================================\n")
 
     failed_captures = 0
+    speech = LatestSpeech(record)
 
     try:
         while True:
@@ -242,6 +234,9 @@ def run_system(trace=None):
                 elif event == "scene_result":
                     latest_text = result.pop("text")
                     latest_duration = result.pop("duration")
+                    read_ns = result.pop("read_ns")
+                    ready_ns = result.pop("ready_ns")
+                    speech.offer(result["frame_id"], latest_text, read_ns, ready_ns)
                     frames_returned += 1
                     record(event, output_chars=len(latest_text), **result)
                     log(f'⚡ [AI SCENE READOUT] (frame {result["frame_id"]}, {latest_duration:.2f}s inference): "{latest_text}"')
@@ -251,6 +246,8 @@ def run_system(trace=None):
                     if event.endswith("_failed"):
                         brain_ready = False
                         latest_text = "Model worker stopped. See the terminal log."
+
+            speech.tick()
 
             # --- CAPTURE FRAME WITH AUTO-RECONNECT ---
             ret, frame = cap.read()
@@ -427,6 +424,10 @@ def run_system(trace=None):
         log("\n🛑 Stopping Mnemosyne...")
     finally:
         log("🧹 Cleaning up system resources...")
+        try:
+            speech.close()
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            record("tts_cleanup_failed", error_type=type(exc).__name__)
         p.terminate()
         p.join()
         if cap:
