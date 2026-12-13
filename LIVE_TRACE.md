@@ -17,3 +17,9 @@ This trace complements the synthetic diagnostic. It does not measure the effect 
 ## Experimental low-stale narration
 
 The camera/model trace also logs speech launch, duplicate suppression, replacement and stale drops. Narration doesn't wait inside the inference worker. There is only one pending caption; a newer caption replaces it. The defaults skip captions waiting more than 350 ms after inference or whose frames are more than 3 s old at launch decision. This may produce silence instead of a late caption. A process launch is not the first audible word. An already speaking caption is not interrupted by every new caption. Do not use this experiment for navigation or obstacle avoidance; bench-test with staged scenes only.
+
+### Compare duplicate suppression and voice
+
+Hold the same mug or desk view for 20 seconds, switch to another object, then go back. Case, whitespace and final periods are ignored for duplicate matching. The same caption as the most recently launched one stays silent even after eight seconds; a different spoken caption re-arms it. A failed speech process does not count as spoken. This compares text, not visual similarity, so substantially reworded captions can still repeat the same idea.
+
+The default macOS rate remains 220 WPM. Run `say -v '?'` for installed voices. Set `MNEMOSYNE_TTS_VOICE='Voice Name'` and, optionally, `MNEMOSYNE_TTS_RATE=220` before the command above to try a different voice at the same rate. Try one installed voice at a time; model and camera settings are unchanged. The CSV's `tts_finished` / `tts_failed` events report process elapsed time and exit code, not actual audio onset or duration. If the run still sounds delayed, note which scene change was late or silent.

@@ -14,7 +14,8 @@ TRACE_FIELDS = ("utc", "run_id", "event", "frame_id", "camera_index", "source_wi
                 "source_height", "input_width", "input_height", "resize_ms",
                 "queue_ms", "inference_ms", "after_read_to_result_ms", "output_chars",
                 "frames_read", "frames_sent", "frames_returned", "error_type",
-                "read_to_tts_launch_ms", "result_to_tts_launch_ms")
+                "read_to_tts_launch_ms", "result_to_tts_launch_ms",
+                "tts_process_ms", "tts_exit_code")
 
 def elapsed_ms(start, end):
     return round((end - start) / 1e6, 3)

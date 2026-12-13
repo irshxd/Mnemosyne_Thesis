@@ -1,10 +1,10 @@
 import sys
 import unittest
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/"server"))
-from speech_latest import LatestSpeech, WAIT_NS, AGE_NS
+from speech_latest import LatestSpeech, WAIT_NS, AGE_NS, system_speech
 
 class LatestSpeechTests(unittest.TestCase):
     def setUp(self):
@@ -48,3 +48,29 @@ class LatestSpeechTests(unittest.TestCase):
         self.trace.assert_any_call("tts_duplicate",frame_id=2)
         self.s.close()
         self.proc.terminate.assert_called_once()
+
+    def test_repeat_after_long_pause_is_suppressed_until_another_caption(self):
+        self.offer(1,"White mug."); self.s.tick()
+        self.now+=12_000_000_000
+        self.proc.poll.return_value=0
+        self.offer(2,"WHITE  mug"); self.s.tick()
+        self.trace.assert_any_call("tts_duplicate",frame_id=2)
+        self.offer(3,"No white mug."); self.s.tick()
+        self.offer(4,"White mug"); self.s.tick()
+        self.assertEqual([x.args[0] for x in self.launch.call_args_list],
+                         ["White mug.","No white mug.","White mug"])
+
+    def test_failed_process_does_not_silence_retry(self):
+        self.offer(1,"Mug"); self.s.tick()
+        self.proc.poll.return_value=1
+        self.now+=500_000_000
+        self.offer(2,"Mug"); self.s.tick()
+        self.trace.assert_any_call("tts_failed",frame_id=1,tts_exit_code=1,tts_process_ms=500.0)
+        self.assertEqual(self.launch.call_count,2)
+
+    def test_mac_voice_options(self):
+        with patch("speech_latest.sys.platform","darwin"), \
+             patch.dict("speech_latest.os.environ",{"MNEMOSYNE_TTS_VOICE":"Samantha","MNEMOSYNE_TTS_RATE":"215"}), \
+             patch("speech_latest.subprocess.Popen") as popen:
+            system_speech("A mug")
+        popen.assert_called_once_with(["say","-r","215","-v","Samantha"," A mug"])
