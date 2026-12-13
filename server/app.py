@@ -15,7 +15,7 @@ TRACE_FIELDS = ("utc", "run_id", "event", "frame_id", "camera_index", "source_wi
                 "queue_ms", "inference_ms", "after_read_to_result_ms", "output_chars",
                 "frames_read", "frames_sent", "frames_returned", "error_type",
                 "read_to_tts_launch_ms", "result_to_tts_launch_ms",
-                "tts_process_ms", "tts_exit_code")
+                "tts_process_ms", "tts_exit_code", "tts_words", "tts_drop_reason")
 
 def elapsed_ms(start, end):
     return round((end - start) / 1e6, 3)
@@ -33,6 +33,9 @@ SCAN_INTERVAL = 0.5
 def log(msg):
     timestamp = datetime.datetime.now().strftime("%H:%M:%S.%f")[:-3]
     print(f"[{timestamp}] {msg}", flush=True)
+
+LIVE_SCENE_PROMPT = ("Describe the main visible object or scene in one short sentence, "
+                     "6 to 8 words. No lists, labels, or extra explanation.")
 
 # --- PROCESS B: THE BRAIN (GPU/MPS/CUDA) ---
 def brain_process_entry(input_queue, output_queue):
@@ -58,7 +61,7 @@ def brain_process_entry(input_queue, output_queue):
             start = time.perf_counter_ns()
             output_queue.put({"event": "worker_received", "frame_id": frame_id,
                               "queue_ms": elapsed_ms(submitted_ns, start)})
-            text = ai.describe_scene(frame, max_tokens=20)
+            text = ai.describe_scene(frame, max_tokens=20, prompt=LIVE_SCENE_PROMPT)
             finish = time.perf_counter_ns()
             duration = (finish - start) / 1e9
             

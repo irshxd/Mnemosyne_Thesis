@@ -1,5 +1,6 @@
 """Experimental best-effort narration. No safety or acoustic-onset guarantees."""
 import os
+import re
 import subprocess
 import sys
 import time
@@ -7,6 +8,42 @@ import time
 # Bench defaults: bound waiting after inference and total frame age at launch.
 WAIT_NS = 350_000_000
 AGE_NS = 3_000_000_000
+
+
+# Bound spoken length without slicing in the middle of a sentence.
+MAX_SPEECH_WORDS = 12
+_LIST_START = re.compile(r"^(?:(?P<label>[0-9]+|[a-zA-Z])[.)]|[-*•])\s+")
+_SENTENCE_END = re.compile(r"(?<!\.)[.!?](?=\s|$)")
+_DANGLING = re.compile(r"\b(?:a|an|the|and|or|but|to|of|with|in|at|on|by|for|from|is|are|has|have)$",
+                       re.IGNORECASE)
+
+
+def prepare_caption(raw):
+    """Select a brief utterance; never send list markers or word chunks to TTS."""
+    text = raw.strip()
+    if not text:
+        return None, "empty"
+    marker = _LIST_START.match(text)
+    if marker:
+        text = text[marker.end():]
+        label = marker.group("label")
+        if label:
+            following = str(int(label) + 1) if label.isdecimal() else chr(ord(label.lower()) + 1)
+            text = re.split(r"\s+" + re.escape(following) + r"[.)](?:\s+|$)", text, maxsplit=1,
+                            flags=re.IGNORECASE)[0]
+        text = text.splitlines()[0] if text else ""
+    text = " ".join(text.split())
+    end = _SENTENCE_END.search(text)
+    if end:
+        text = text[:end.end()]
+    if not text or not any(ch.isalnum() for ch in text):
+        return None, "empty"
+    if len(text.split()) > MAX_SPEECH_WORDS:
+        return None, "over_budget"
+    stem = text.rstrip(".!?…")
+    if text.endswith(("...", "…", ",", ":", ";")) or _DANGLING.search(stem):
+        return None, "unfinished"
+    return text if text[-1] in ".!?" else text + ".", None
 
 
 def system_speech(text):
@@ -36,8 +73,13 @@ class LatestSpeech:
     def offer(self, frame_id, text, read_ns, ready_ns):
         if self.pending is not None:
             self.record("tts_superseded", frame_id=self.pending[0])
-        key = " ".join(text.casefold().split()).rstrip(".").rstrip()
-        self.pending = (frame_id, text, key, read_ns, ready_ns) if key else None
+        self.pending = None
+        text, reason = prepare_caption(text)
+        if reason:
+            self.record("tts_filtered", frame_id=frame_id, tts_drop_reason=reason)
+            return
+        key = text.casefold().rstrip(".").rstrip()
+        self.pending = (frame_id, text, key, read_ns, ready_ns)
 
     def tick(self):
         if self.active is not None:
@@ -56,7 +98,8 @@ class LatestSpeech:
         now = self.clock()
         if now - read_ns > AGE_NS or now - ready_ns > WAIT_NS:
             self.pending = None
-            self.record("tts_stale", frame_id=frame_id)
+            self.record("tts_stale", frame_id=frame_id,
+                        tts_drop_reason="active_speech" if self.active is not None else "age_limit")
         elif key == self.last_key:
             self.pending = None
             self.record("tts_duplicate", frame_id=frame_id)
@@ -71,6 +114,7 @@ class LatestSpeech:
             self.last_key = key
             self.active_launch = (frame_id, launched)
             self.record("tts_launched", frame_id=frame_id,
+                        tts_words=len(text.split()),
                         read_to_tts_launch_ms=round((launched-read_ns)/1e6,3),
                         result_to_tts_launch_ms=round((launched-ready_ns)/1e6,3))
 
