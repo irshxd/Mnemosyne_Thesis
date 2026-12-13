@@ -24,3 +24,6 @@ moondream-4bit/model.safetensors
 
 # Local diagnostics (never commit benchmark logs)
 /diagnostics/
+
+# Optional offline voice assets
+/.tts-models/

@@ -15,7 +15,8 @@ TRACE_FIELDS = ("utc", "run_id", "event", "frame_id", "camera_index", "source_wi
                 "queue_ms", "inference_ms", "after_read_to_result_ms", "output_chars",
                 "frames_read", "frames_sent", "frames_returned", "error_type",
                 "read_to_tts_launch_ms", "result_to_tts_launch_ms",
-                "tts_process_ms", "tts_exit_code", "tts_words", "tts_drop_reason")
+                "tts_process_ms", "tts_exit_code", "tts_words", "tts_drop_reason",
+                "tts_backend", "tts_synth_ms", "tts_pcm_ms")
 
 def elapsed_ms(start, end):
     return round((end - start) / 1e6, 3)
@@ -26,6 +27,7 @@ if SERVER_DIR not in sys.path:
     sys.path.insert(0, SERVER_DIR)
 
 from speech_latest import LatestSpeech
+from voice_engines import VoiceSelector
 
 # --- CONFIGURATION ---
 SCAN_INTERVAL = 0.5   
@@ -217,11 +219,32 @@ def run_system(trace=None):
 
     log("\n=================================================================")
     log("👁️ MNEMOSYNE RUNNING: Point camera at your surroundings")
-    log("🕹️ UI CONTROLS: Press 'c' to cycle cameras, [0-9] to switch, 'q' to quit.")
+    log("🕹️ UI CONTROLS: Press 'c' to cycle cameras, [0-9] to switch, 't' for voice, 'q' to quit.")
     log("=================================================================\n")
 
     failed_captures = 0
-    speech = LatestSpeech(record)
+    voices = VoiceSelector(log)
+
+    def record_speech(event, **details):
+        details.setdefault("tts_backend", voices.backend)
+        record(event, **details)
+
+    speech = LatestSpeech(record_speech, launch=voices.launch)
+    voice_hitbox = None
+    voice_clicked = False
+    mouse_hooked = False
+
+    def on_preview_click(event, x, y, flags, userdata):
+        nonlocal voice_clicked
+        if event == cv2.EVENT_LBUTTONUP and voice_hitbox:
+            x1, y1, x2, y2 = voice_hitbox
+            voice_clicked = x1 <= x <= x2 and y1 <= y <= y2
+
+    def switch_voice():
+        nonlocal speech
+        speech.close()
+        voices.cycle()
+        speech = LatestSpeech(record_speech, launch=voices.launch)
 
     try:
         while True:
@@ -251,7 +274,12 @@ def run_system(trace=None):
                         brain_ready = False
                         latest_text = "Model worker stopped. See the terminal log."
 
-            speech.tick()
+            if voice_clicked:
+                voice_clicked = False
+                switch_voice()
+            voices.tick()
+            if voices.state != 'loading':
+                speech.tick()
 
             # --- CAPTURE FRAME WITH AUTO-RECONNECT ---
             ret, frame = cap.read()
@@ -374,16 +402,30 @@ def run_system(trace=None):
                                 cv2.FONT_HERSHEY_SIMPLEX, 0.65, text_color, 2, cv2.LINE_AA)
                     
                     # Sub-legend with Key controls
-                    latency_str = f"Latency: {latest_duration:.2f}s" if 'latest_duration' in locals() else "Scanning..."
-                    cv2.putText(frame, f"{latency_str}  |  'r' Rescan  |  'c'/[0-9] Switch Cam  |  'q' Quit", 
-                                (15, h - 12), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (180, 180, 180), 1, cv2.LINE_AA)
+                    latency_str = f"Model: {latest_duration:.2f}s" if 'latest_duration' in locals() else "Scanning..."
+                    font = cv2.FONT_HERSHEY_SIMPLEX
+                    voice_label = f"T: Voice [{voices.label}]"
+                    label_width = cv2.getTextSize(voice_label, font, 0.45, 1)[0][0]
+                    voice_hitbox = (12, h - 29, 27 + label_width, h - 5)
+                    cv2.rectangle(frame, voice_hitbox[:2], voice_hitbox[2:], (120, 160, 180), 1)
+                    cv2.putText(frame, voice_label, (19, h - 12), font, 0.45, (210, 230, 240), 1)
+                    cv2.putText(frame, f"{latency_str}  |  R: Rescan  |  C/0-9: Camera  |  Q: Quit",
+                                (voice_hitbox[2] + 10, h - 12), font, 0.45, (180, 180, 180), 1)
+                    window = "Mnemosyne Edge Vision HUD"
+                    cv2.imshow(window, frame)
+                    if not mouse_hooked:
+                        mouse_hooked = True
+                        try:
+                            cv2.setMouseCallback(window, on_preview_click)
+                        except cv2.error as exc:
+                            log(f"Preview mouse controls unavailable, use T: {exc}")
 
-                    cv2.imshow("Mnemosyne Edge Vision HUD", frame)
-                    
                     # --- KEYBOARD CONTROLS & LIVE CAMERA SWITCHING ---
                     key = cv2.waitKey(1) & 0xFF
                     if key == ord('q') or key == ord('Q'):
                         break
+                    elif key in (ord('t'), ord('T')):
+                        switch_voice()
                     elif key == ord('r') or key == ord('R'):
                         log("🔄 User pressed 'r': Rescanning connected hardware cameras...")
                         mac_cams = get_macos_camera_names()
@@ -432,6 +474,7 @@ def run_system(trace=None):
             speech.close()
         except (OSError, subprocess.TimeoutExpired) as exc:
             record("tts_cleanup_failed", error_type=type(exc).__name__)
+        voices.close()
         p.terminate()
         p.join()
         if cap:

@@ -27,3 +27,17 @@ The default macOS rate remains 220 WPM. Run `say -v '?'` for installed voices. S
 ### Short speech pass
 
 The live prompt asks for one 6–8 word scene sentence at the same token cap. The speech filter keeps the first short sentence or first list item, strips list markers, and skips obvious incomplete or over-budget captions instead of sending word fragments. The text HUD and terminal still show the raw result. The CSV now records words launched, filtered captions and whether an expired caption still had a speech process active at the decision point. Compare counts and elapsed process time with the same scenes and voice. Process time still does not measure audible speech onset.
+
+### Voice comparison in the preview
+
+Install voices once from the experiments checkout using the same interpreter as the app:
+
+~~~bash
+bash scripts/setup_tts.sh ../Moondream_4bit/venv/bin/python
+~~~
+
+Adjust the interpreter path if your environment is named .venv. The optional setup installs Sherpa-ONNX and sounddevice and downloads Kokoro INT8 and a Piper Lessac Medium voice from Sherpa-ONNX. It requires internet for setup only; the app runs both locally. Linux audio additionally needs PortAudio available to sounddevice. The optional models live in the ignored .tts-models folder; no models are bundled in Git.
+
+Click the **Voice** button in the preview or press **T** to cycle **System → Kokoro → Piper → System**. The HUD shows loading or system fallback if a voice is unavailable. Switching stops the old utterance, drops its queued caption, and keeps only the selected neural engine loaded. The terminal prints the specific reason if a voice fails to load. After switching, point at a different object or wait for the next fresh caption.
+
+tts_backend identifies the actual engine used. tts_synth_ms measures neural generation, tts_pcm_ms is the generated audio length, and tts_process_ms includes speech-worker or process lifetime. None measures actual first audible word. Compare the same short scenes under each voice, after the HUD says it is ready.

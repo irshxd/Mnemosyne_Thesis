@@ -86,12 +86,14 @@ class LatestSpeech:
             code = self.active.poll()
             if code is not None:
                 frame_id, launched = self.active_launch
+                metrics = getattr(self.active, "metrics", {})
                 self.active = self.active_launch = None
                 if code != 0:
                     self.last_key = ""
                 self.record("tts_finished" if code == 0 else "tts_failed",
                             frame_id=frame_id, tts_exit_code=code,
-                            tts_process_ms=round((self.clock()-launched)/1e6,3))
+                            tts_process_ms=round((self.clock()-launched)/1e6,3),
+                            **(metrics if isinstance(metrics, dict) else {}))
         if self.pending is None:
             return
         frame_id, text, key, read_ns, ready_ns = self.pending
